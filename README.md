@@ -4,6 +4,10 @@
 
 项目采用 **零依赖静态站点 + PWA** 架构，不需要构建步骤，可直接部署到 GitHub Pages；已配好的高保真插图与配音可离线缓存。
 
+**在线体验：** <https://zaleqzzhang.github.io/milo-english-planet/>
+
+**源码仓库：** <https://github.com/zaleqzzhang/milo-english-planet>
+
 ## 核心体验
 
 - **六大主题课程**：问候自我介绍、水果野餐、动物园、我的一天、天气、生日派对。每个主题包含 6 个单词、自然拼读、核心句型、句子搭建和跟读挑战。
