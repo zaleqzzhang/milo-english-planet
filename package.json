@@ -1,0 +1,10 @@
+{
+  "name": "milo-english-planet",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Milo 英语星球：为小学二年级打造的趣味英语口语陪练伙伴",
+  "scripts": {
+    "serve": "python3 -m http.server 4173",
+    "check": "node scripts/check.mjs"
+  }
+}

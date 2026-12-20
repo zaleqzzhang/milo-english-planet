@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#fff8ec" />
+    <meta name="description" content="Milo 英语星球——为小学二年级打造的趣味英语口语陪练伙伴，支持主题学习、情景对话、语音互动与 AI 自由聊天。" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Milo 英语星球" />
+    <title>Milo 英语星球 · 快乐开口说英语</title>
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./assets/favicon.ico" sizes="any" />
+    <link rel="icon" href="./assets/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./assets/icon-192.png" />
+    <link rel="preload" as="image" href="./public/images/hero-milo.webp" type="image/webp" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">跳到主要内容</a>
+    <div id="app">
+      <div class="boot-splash" aria-live="polite">
+        <div class="boot-mascot">
+          <span class="boot-ring"></span>
+          <span class="boot-face">M</span>
+        </div>
+        <p>Milo 正在点亮英语星球…</p>
+      </div>
+    </div>
+    <div id="modal-root"></div>
+    <div id="toast-root" aria-live="polite" aria-atomic="true"></div>
+    <noscript>
+      <div class="noscript-card">请开启 JavaScript 后再和 Milo 一起学英语。</div>
+    </noscript>
+    <script type="module" src="./js/app.js"></script>
+  </body>
+</html>
