@@ -1,4 +1,4 @@
-const CACHE_VERSION = "milo-english-v3";
+const CACHE_VERSION = "milo-english-v4";
 const INDEX_URL = new URL("./index.html", self.registration.scope).href;
 const CORE_ASSETS = [
   "./",

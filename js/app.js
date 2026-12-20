@@ -437,7 +437,7 @@ function renderWordsTab(unit) {
         <div>
           <span class="section-kicker">WORD TREASURE</span>
           <h2>今天要收藏的 6 个单词</h2>
-          <p>点小喇叭听每个单词；点“加入跟读”或直接使用下方跟读卡。单词会自动进入“我的星球”词库。</p>
+          <p>点小喇叭听每个单词，再用下方跟读卡大声说出来。单词会自动进入“我的星球”词库。</p>
         </div>
         <button class="audio-pill" data-action="play-unit-audio" data-audio="${unit.audio}" data-label="单词朗读" type="button">${icon("volume", 19)} <span><small>LISTEN</small>听 Milo 读一遍</span></button>
       </div>
@@ -1283,6 +1283,7 @@ function speakSample(text, options = {}) {
 }
 
 function markPracticeSuccess(key, target, zh, groups, heard, usedVoice = true) {
+  const alreadyRewarded = ui.practice.key === key && ui.practice.status === "success";
   ui.practice = {
     key,
     status: "success",
@@ -1292,6 +1293,7 @@ function markPracticeSuccess(key, target, zh, groups, heard, usedVoice = true) {
       ? `我听到了：“${heard}”。发音清楚，声音也很自信！`
       : "你已经大声读过啦！相信自己的声音，下一次继续闪闪发光。"
   };
+  if (alreadyRewarded) return;
   addStars(state, 2, "practice");
   state.stats.totalSpeak += 1;
   const completed = recordDaily(state, "speak", 1);
