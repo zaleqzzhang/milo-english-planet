@@ -581,6 +581,25 @@ export const providers = {
   custom: { label: "自定义兼容接口", baseUrl: "", model: "" }
 };
 
+export const ttsProviders = {
+  openai: {
+    label: "OpenAI TTS",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4o-mini-tts",
+    voice: "coral"
+  },
+  custom: {
+    label: "自定义 OpenAI 兼容 TTS",
+    baseUrl: "",
+    model: "tts-1",
+    voice: "alloy"
+  }
+};
+
+export const ttsVoices = [
+  "coral", "alloy", "ash", "ballad", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"
+];
+
 export const dailyPhrases = [
   { en: "Speak loud. Shine bright!", zh: "大声说，闪闪发光！", emoji: "🌟" },
   { en: "Mistakes help us grow!", zh: "小错误会让我们长大！", emoji: "🌱" },

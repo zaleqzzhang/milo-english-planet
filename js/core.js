@@ -1,4 +1,4 @@
-import { dailyMissions, providers } from "./data.js";
+import { dailyMissions, providers, ttsProviders } from "./data.js";
 
 const STORAGE_KEY = "milo-english-planet-v1";
 
@@ -21,6 +21,17 @@ function defaultLLM() {
     provider: "openai",
     baseUrl: providers.openai.baseUrl,
     model: providers.openai.model,
+    apiKey: ""
+  };
+}
+
+function defaultTTS() {
+  return {
+    enabled: false,
+    provider: "openai",
+    baseUrl: ttsProviders.openai.baseUrl,
+    model: ttsProviders.openai.model,
+    voice: ttsProviders.openai.voice,
     apiKey: ""
   };
 }
@@ -64,6 +75,7 @@ function defaultState() {
       dailyGoal: 15
     },
     llm: defaultLLM(),
+    tts: defaultTTS(),
     chatHistory: []
   };
 }
@@ -241,6 +253,14 @@ export function similarityScore(transcript, target) {
 let currentAudio = null;
 let currentAudioMeta = null;
 let currentResolve = null;
+let currentObjectUrl = "";
+
+function releaseCurrentObjectUrl() {
+  if (currentObjectUrl) {
+    URL.revokeObjectURL(currentObjectUrl);
+    currentObjectUrl = "";
+  }
+}
 
 export function stopAudio() {
   if (currentAudio) {
@@ -252,19 +272,24 @@ export function stopAudio() {
     currentResolve?.();
     currentResolve = null;
   }
+  releaseCurrentObjectUrl();
   if ("speechSynthesis" in window) window.speechSynthesis.cancel();
 }
 
 export function playAudio(file, options = {}) {
   const { onStart, onEnd, onError, rate = 1, loop = false } = options;
   stopAudio();
-  const src = /^(https?:|\.?\/)/.test(file) ? file : `./public/audio/${file}`;
-  const audio = new Audio(assetUrl(src));
+  const isBlob = typeof Blob !== "undefined" && file instanceof Blob;
+  const src = isBlob
+    ? URL.createObjectURL(file)
+    : (/^(https?:|\.?\/)/.test(file) ? file : `./public/audio/${file}`);
+  if (isBlob) currentObjectUrl = src;
+  const audio = new Audio(isBlob ? src : assetUrl(src));
   audio.preload = "auto";
   audio.playbackRate = rate;
   audio.loop = loop;
   currentAudio = audio;
-  currentAudioMeta = { src, options };
+  currentAudioMeta = { src, options, isBlob };
 
   return new Promise((resolve) => {
     let settled = false;
@@ -274,6 +299,7 @@ export function playAudio(file, options = {}) {
       if (currentAudio === audio) {
         currentAudio = null;
         currentAudioMeta = null;
+        releaseCurrentObjectUrl();
       }
       currentResolve = null;
       onEnd?.();
@@ -290,6 +316,10 @@ export function playAudio(file, options = {}) {
       if (settled) return;
       settled = true;
       if (currentAudio === audio) currentAudio = null;
+      if (currentAudioMeta?.src === src) {
+        currentAudioMeta = null;
+        releaseCurrentObjectUrl();
+      }
       currentResolve = null;
       onError?.(new Error(`Audio failed: ${src}`));
       document.dispatchEvent(new CustomEvent("milo:audio", { detail: { state: "error", src } }));
@@ -299,6 +329,10 @@ export function playAudio(file, options = {}) {
       if (settled) return;
       settled = true;
       if (currentAudio === audio) currentAudio = null;
+      if (currentAudioMeta?.src === src) {
+        currentAudioMeta = null;
+        releaseCurrentObjectUrl();
+      }
       currentResolve = null;
       onError?.(error);
       document.dispatchEvent(new CustomEvent("milo:audio", { detail: { state: "error", src } }));

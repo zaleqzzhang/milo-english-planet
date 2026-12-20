@@ -3813,6 +3813,11 @@ textarea:focus-visible,
   font-weight: 800;
 }
 
+.ai-tag.tts-tag {
+  color: #0c655e;
+  background: var(--teal-soft);
+}
+
 .suggestion-row {
   display: flex;
   flex-wrap: wrap;
@@ -5208,6 +5213,44 @@ textarea:focus-visible,
 
 .ai-toggle {
   background: var(--teal-pale);
+}
+
+.settings-divider {
+  height: 1px;
+  margin: 3px 0;
+  background: var(--line);
+}
+
+.tts-toggle {
+  background: #f1f8fb;
+}
+
+.ai-notes code,
+.toggle-row code {
+  padding: 1px 4px;
+  border-radius: 5px;
+  color: var(--teal);
+  background: rgba(15, 118, 110, 0.08);
+  font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+  font-size: 0.92em;
+}
+
+.tts-test-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: #f8f6ef;
+}
+
+.tts-test-row > span {
+  flex: 1;
+  min-width: 190px;
+  color: var(--ink-soft);
+  font-size: 8.8px;
+  line-height: 1.5;
 }
 
 .secret-input {

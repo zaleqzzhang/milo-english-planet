@@ -181,3 +181,53 @@ export async function askLLM({ baseUrl, apiKey, model, messages, signal }) {
   if (!content) throw new Error("模型返回了空内容");
   return String(content).trim();
 }
+
+export async function synthesizeSpeech({ baseUrl, apiKey, model, voice, input, instructions = "", signal }) {
+  const endpoint = `${String(baseUrl || "").replace(/\/+$/, "")}/audio/speech`;
+  const text = String(input || "").trim();
+  if (!baseUrl || !model || !voice) throw new Error("请先填写 TTS 接口地址、模型和音色");
+  if (!text) throw new Error("没有可朗读的文本");
+  const headers = { "Content-Type": "application/json" };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const payload = {
+    model,
+    input: text,
+    voice,
+    response_format: "mp3"
+  };
+  if (instructions && /gpt-4o.*tts/i.test(model)) payload.instructions = instructions;
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers,
+    signal,
+    body: JSON.stringify(payload)
+  });
+  if (!response.ok) {
+    let detail = "";
+    try {
+      const errorBody = await response.json();
+      detail = errorBody?.error?.message || errorBody?.message || "";
+    } catch {
+      try {
+        detail = (await response.text()).slice(0, 180);
+      } catch {
+        detail = "";
+      }
+    }
+    throw new Error(detail ? `${response.status}: ${detail}` : `TTS 请求失败（${response.status}）`);
+  }
+  const contentType = response.headers.get("content-type") || "";
+  if (contentType.includes("application/json")) {
+    let detail = "TTS 接口返回了 JSON，而不是音频";
+    try {
+      const errorBody = await response.json();
+      detail = errorBody?.error?.message || errorBody?.message || detail;
+    } catch {
+      // Keep the content-type error.
+    }
+    throw new Error(detail);
+  }
+  const buffer = await response.arrayBuffer();
+  if (!buffer.byteLength) throw new Error("TTS 接口返回了空音频");
+  return new Blob([buffer], { type: "audio/mpeg" });
+}

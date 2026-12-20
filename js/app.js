@@ -1,4 +1,6 @@
-import { units, phonics, dialogues, quickTopics, badges, dailyMissions, providers, dailyPhrases } from "./data.js";
+import {
+  units, phonics, dialogues, quickTopics, badges, dailyMissions, providers, ttsProviders, ttsVoices, dailyPhrases
+} from "./data.js";
 import { icon } from "./icons.js";
 import {
   loadState, saveState, resetState, escapeHtml, normalizeText, shuffle, dayOfYear,
@@ -7,7 +9,7 @@ import {
   stopListening, startListening, playSfx, launchConfetti, showToast, openModal, closeModal,
   todayKey
 } from "./core.js";
-import { makeLocalReply, buildSystemPrompt, askLLM } from "./chat.js";
+import { makeLocalReply, buildSystemPrompt, askLLM, synthesizeSpeech } from "./chat.js";
 
 let state = loadState();
 const ui = {
@@ -23,9 +25,11 @@ const ui = {
   chatListening: false,
   chatInterim: "",
   chatBusy: false,
+  ttsBusy: false,
   pendingChatPrompt: null,
   settingsTab: "learning",
   testingLLM: false,
+  testingTTS: false,
   installPrompt: null,
   onboardingShown: false,
   lastRewardKey: ""
@@ -780,12 +784,39 @@ function llmReady() {
   return Boolean(state.llm?.enabled && state.llm?.baseUrl && state.llm?.model);
 }
 
+function ttsResolvedConfig() {
+  const tts = state.tts || {};
+  const baseUrl = String(tts.baseUrl || "").replace(/\/+$/, "");
+  const llmBaseUrl = String(state.llm?.baseUrl || "").replace(/\/+$/, "");
+  const apiKey = tts.apiKey || (baseUrl && baseUrl === llmBaseUrl ? state.llm?.apiKey : "");
+  return { ...tts, baseUrl, apiKey };
+}
+
+function ttsReady() {
+  const tts = ttsResolvedConfig();
+  return Boolean(
+    tts.enabled && tts.baseUrl && tts.model && tts.voice &&
+    (tts.apiKey || tts.provider === "custom")
+  );
+}
+
 function chatStatusLabel() {
   if (llmReady()) {
     const provider = providers[state.llm.provider]?.label || state.llm.provider;
-    return { label: `${provider} 大模型已连接`, sub: `模型：${state.llm.model}`, tone: "online" };
+    return {
+      label: `${provider} 大模型已连接`,
+      sub: `聊天 ${state.llm.model} · 发音 ${ttsReady() ? state.tts.model : "浏览器 TTS"}`,
+      tone: "online"
+    };
   }
-  return { label: "离线陪聊模式", sub: "无需密钥也能聊 · 可接入大模型", tone: "local" };
+  if (ttsReady()) {
+    return {
+      label: "TTS 大模型发音已连接",
+      sub: `离线聊天 · 发音 ${state.tts.model}`,
+      tone: "online"
+    };
+  }
+  return { label: "离线陪聊模式", sub: "无需密钥也能聊 · 可接入大模型与 TTS", tone: "local" };
 }
 
 function renderChatMessage(message, index) {
@@ -809,6 +840,7 @@ function renderChatMessage(message, index) {
         <div class="message-tools">
           <button class="speak-message-btn" data-action="speak-message" data-index="${index}" type="button">${icon("volume", 15)} 听 Milo 读</button>
           ${message.source === "llm" ? `<span class="ai-tag">${icon("sparkles", 13)} 大模型生成</span>` : ""}
+          ${ttsReady() && !message.audio ? `<span class="ai-tag tts-tag">${icon("volume", 13)} TTS 发音</span>` : ""}
         </div>
         ${message.suggestions?.length ? `<div class="suggestion-row">${message.suggestions.map((suggestion) => `<button data-action="chat-suggestion" data-text="${escapeHtml(suggestion)}" type="button">${escapeHtml(suggestion)}</button>`).join("")}</div>` : ""}
       </div>
@@ -824,7 +856,7 @@ function renderChat() {
       <div class="chat-layout">
         <aside class="chat-sidebar">
           <div class="chat-side-card mascot-card">
-            <div class="mascot-orb ${ui.chatListening ? "is-listening" : ui.chatBusy ? "is-thinking" : ""}">
+            <div class="mascot-orb ${ui.chatListening ? "is-listening" : ui.chatBusy || ui.ttsBusy ? "is-thinking" : ""}">
               <span class="orb-ring ring-one"></span>
               <span class="orb-ring ring-two"></span>
               <img src="./public/images/mascot-avatar.webp" alt="Milo，你的英语聊天伙伴" onerror="this.src='./public/images/hero-milo.webp'" />
@@ -854,7 +886,7 @@ function renderChat() {
           <header class="chat-panel-head">
             <div class="chat-head-person">
               <span class="mini-avatar"><img src="./public/images/mascot-avatar.webp" alt="" onerror="this.src='./public/images/hero-milo.webp'" /></span>
-              <div><strong>Milo</strong><span class="chat-live-status"><i></i>${ui.chatBusy ? "正在组织语言…" : ui.chatListening ? "正在听你说…" : "随时准备好和你聊天"}</span></div>
+              <div><strong>Milo</strong><span class="chat-live-status"><i></i>${ui.chatBusy ? "正在组织语言…" : ui.ttsBusy ? "正在用 TTS 大模型发音…" : ui.chatListening ? "正在听你说…" : "随时准备好和你聊天"}</span></div>
             </div>
             <div class="chat-head-actions">
               <button class="icon-button soft" data-action="play-chat-open" type="button" aria-label="播放 Milo 的招呼">${icon("volume", 18)}</button>
@@ -1167,12 +1199,14 @@ function renderSettingsModal() {
       </form>`;
   } else if (tab === "ai") {
     const llm = state.llm;
+    const tts = state.tts || ttsProviders.openai;
     content = `
       <form class="settings-form" data-form="settings-ai">
         <div class="ai-info-banner">
           <span>${icon("bot", 24)}</span>
-          <div><strong>让 Milo 接入真正的 AI 大模型</strong><p>开启后，自由聊天会由你选择的大模型生成回复，能围绕孩子感兴趣的任何话题自然对话、温柔纠错并继续追问。</p></div>
+          <div><strong>让 Milo 的大脑和声音都接入大模型</strong><p>聊天模型负责自然对话、温柔纠错和继续追问；TTS 大模型负责把自由聊天的回复变成自然、清晰、有感情的声音。</p></div>
         </div>
+        <div class="settings-section-title"><span>${icon("message", 19)}</span><div><h3>AI 聊天大脑</h3><p>自由聊天默认使用离线陪聊引擎，也可以接入任意 OpenAI 兼容对话模型。</p></div></div>
         <label class="toggle-row ai-toggle"><div><strong>启用大模型自由聊天</strong><small>关闭时使用内置离线陪聊引擎，同样可以聊 20+ 个常见话题</small></div><input name="enabled" type="checkbox" ${llm.enabled ? "checked" : ""} /><span class="toggle-ui"></span></label>
         <div class="form-grid two">
           <label class="form-field"><span>服务商</span><select name="provider">${Object.entries(providers).map(([id, item]) => `<option value="${id}" ${llm.provider === id ? "selected" : ""}>${item.label}</option>`).join("")}</select></label>
@@ -1188,8 +1222,33 @@ function renderSettingsModal() {
           <p>${icon("shield", 15)} 系统提示词会要求模型使用二年级能听懂的短句、温柔纠错，并拒绝隐私和不适龄话题。</p>
         </div>
         <div id="llm-test-result" class="test-result" aria-live="polite"></div>
+
+        <div class="settings-divider"></div>
+        <div class="settings-section-title"><span>${icon("volume", 19)}</span><div><h3>AI 语音发音（TTS 大模型）</h3><p>为自由聊天的每一条 Milo 回复合成自然语音；固定课程与情景对话仍使用已内置的高质量配音。</p></div></div>
+        <label class="toggle-row ai-toggle tts-toggle"><div><strong>使用 TTS 大模型朗读聊天回复</strong><small>开启后调用 OpenAI 兼容 <code>/audio/speech</code> 接口；关闭或失败时回退浏览器朗读</small></div><input name="ttsEnabled" type="checkbox" ${tts.enabled ? "checked" : ""} /><span class="toggle-ui"></span></label>
+        <div class="form-grid two">
+          <label class="form-field"><span>TTS 服务商</span><select name="ttsProvider">${Object.entries(ttsProviders).map(([id, item]) => `<option value="${id}" ${tts.provider === id ? "selected" : ""}>${item.label}</option>`).join("")}</select></label>
+          <label class="form-field"><span>TTS 模型</span><input name="ttsModel" type="text" value="${escapeHtml(tts.model)}" placeholder="例如 gpt-4o-mini-tts" autocomplete="off" /></label>
+        </div>
+        <div class="form-grid two">
+          <label class="form-field"><span>TTS 音色</span><input name="ttsVoice" type="text" list="tts-voice-options" value="${escapeHtml(tts.voice)}" placeholder="例如 coral" autocomplete="off" /><datalist id="tts-voice-options">${ttsVoices.map((voice) => `<option value="${voice}"></option>`).join("")}</datalist></label>
+          <label class="form-field"><span>TTS 接口地址（OpenAI 兼容）</span><input name="ttsBaseUrl" type="url" value="${escapeHtml(tts.baseUrl)}" placeholder="https://api.openai.com/v1" autocomplete="off" /></label>
+        </div>
+        <label class="form-field"><span>TTS API Key <small>留空时，同接口会自动复用聊天模型 Key</small></span>
+          <div class="secret-input"><input id="tts-api-key" name="ttsApiKey" type="password" value="${escapeHtml(tts.apiKey || "")}" placeholder="可留空或填写独立密钥" autocomplete="off" /><button data-action="toggle-key" type="button" aria-label="显示或隐藏 TTS API Key">${icon("eye", 18)}</button></div>
+        </label>
+        <div class="ai-notes">
+          <p>${icon("sparkles", 15)} 默认使用适合孩子的英语老师语气：发音清楚、节奏舒展、自然亲切；支持 <code>gpt-4o-mini-tts</code>、<code>tts-1</code> 等 OpenAI 兼容语音模型。</p>
+          <p>${icon("shield", 15)} 启用后，Milo 的自由聊天回复文本会发送到所填 TTS 接口用于合成语音；音频仅在内存中播放，不写入聊天记录。</p>
+        </div>
+        <div id="tts-test-result" class="test-result" aria-live="polite"></div>
+        <div class="tts-test-row">
+          <button class="btn btn-soft btn-small" data-action="test-tts" type="button">${icon("volume", 17)} 合成并试听一句</button>
+          <span>试听文本：Hi! I'm Milo. Let's speak English together!</span>
+        </div>
+
         <div class="settings-footer">
-          <button class="btn btn-soft" data-action="test-llm" type="button">${icon("zap", 17)} 测试连接</button>
+          <button class="btn btn-soft" data-action="test-llm" type="button">${icon("zap", 17)} 测试聊天连接</button>
           <button class="btn btn-primary" type="submit">${icon("check", 18)} 保存并启用</button>
         </div>
       </form>`;
@@ -1203,7 +1262,7 @@ function renderSettingsModal() {
         <div class="privacy-grid">
           <div><span>${icon("cloud", 20)}</span><strong>学习进度</strong><p>星星、徽章、单词本、学习记录和聊天历史都保存在当前浏览器的 localStorage。</p></div>
           <div><span>${icon("mic", 20)}</span><strong>语音识别</strong><p>麦克风语音由浏览器提供的 Web Speech 能力识别；应用本身不上传录音。</p></div>
-          <div><span>${icon("bot", 20)}</span><strong>大模型聊天</strong><p>只有主动开启大模型后，聊天文字才会发送到你配置的服务商；离线模式不发送任何聊天内容。</p></div>
+          <div><span>${icon("bot", 20)}</span><strong>大模型聊天与 TTS</strong><p>只有主动开启后，聊天文字才会发送到对话模型；启用 TTS 后，Milo 的回复文本会发送到所填 TTS 服务商合成语音。</p></div>
           <div><span>${icon("heart", 20)}</span><strong>使用建议</strong><p>建议家长陪伴二年级孩子使用，每次 10–15 分钟；如遇网络或识别问题，可点击回应按钮继续学习。</p></div>
         </div>
         <div class="privacy-actions">
@@ -1213,7 +1272,7 @@ function renderSettingsModal() {
         </div>
         <div class="parent-tip-box">
           <strong>${icon("info", 17)} 一个真实的语音小提示</strong>
-          <p>推荐使用最新版 Chrome、Edge 或 Safari。语音识别与自动朗读依赖浏览器和系统语音；如果设备没有麦克风，也可以使用每个场景里的回应按钮和“大声读过啦”按钮继续学习。</p>
+          <p>推荐使用最新版 Chrome、Edge 或 Safari。语音识别由浏览器提供；自由聊天可使用 TTS 大模型发音，失败时自动回退浏览器系统语音。没有麦克风时，也可以使用回应按钮和“大声读过啦”继续学习。</p>
         </div>
         <div class="settings-footer single">
           <button class="btn btn-ghost-danger" data-action="reset-progress" type="button">${icon("trash", 17)} 重置全部学习进度</button>
@@ -1258,6 +1317,7 @@ function markListenStarted() {
 }
 
 function playAsset(file, options = {}) {
+  cancelTTS();
   playSfx("tap", state.settings.sound);
   return playAudio(file, {
     ...options,
@@ -1273,6 +1333,7 @@ function playAsset(file, options = {}) {
 }
 
 function speakSample(text, options = {}) {
+  cancelTTS();
   playSfx("tap", state.settings.sound);
   return speakText(text, {
     lang: options.lang || "en-US",
@@ -1313,6 +1374,7 @@ function markPracticeSuccess(key, target, zh, groups, heard, usedVoice = true) {
 }
 
 function startPracticeFromButton(button) {
+  cancelTTS();
   const { key, target, zh } = button.dataset;
   let groups = [];
   try { groups = JSON.parse(button.dataset.groups || "[]"); } catch { groups = []; }
@@ -1410,6 +1472,7 @@ function triggerBlendAnimation() {
 /* ---------- Dialogue actions ---------- */
 
 function autoPlayDialogueTurn() {
+  cancelTTS();
   const dialogue = currentDialogue();
   if (!dialogue || !ui.dialogue || ui.dialogue.completed) return;
   const turn = dialogue.turns[ui.dialogue.index];
@@ -1465,6 +1528,7 @@ function dialogueWrong(hint, transcript = "") {
 }
 
 function startDialogueListening() {
+  cancelTTS();
   const dialogue = currentDialogue();
   const ds = ui.dialogue;
   if (!dialogue || !ds) return;
@@ -1572,13 +1636,78 @@ function replayDialogue(id) {
 
 /* ---------- Chat actions ---------- */
 
-function autoSpeakMessage(message) {
-  if (!state.settings.sound || !message?.en) return;
-  speakText(message.en, {
+const TTS_INSTRUCTIONS = "Speak like Milo, a warm and cheerful English teacher for a 7-year-old Chinese child. Use clear, natural, unhurried pronunciation with a gentle smile. Read only the provided English text.";
+const ttsBlobCache = new Map();
+let activeTTSAbort = null;
+
+function cancelTTS() {
+  if (activeTTSAbort) {
+    activeTTSAbort.abort();
+    activeTTSAbort = null;
+  }
+  ui.ttsBusy = false;
+}
+
+async function speakChatReply(message, options = {}) {
+  const { manual = false } = options;
+  const text = message?.en;
+  if (!text || (!state.settings.sound && !manual)) return false;
+
+  if (ttsReady()) {
+    cancelTTS();
+    const tts = ttsResolvedConfig();
+    const controller = new AbortController();
+    activeTTSAbort = controller;
+    const timeout = window.setTimeout(() => controller.abort(), 32000);
+    const cacheKey = `${tts.baseUrl}|${tts.model}|${tts.voice}|${text}`;
+    ui.ttsBusy = true;
+    if (ui.view === "chat") renderApp();
+    try {
+      let blob = ttsBlobCache.get(cacheKey);
+      if (!blob) {
+        blob = await synthesizeSpeech({
+          baseUrl: tts.baseUrl,
+          apiKey: tts.apiKey,
+          model: tts.model,
+          voice: tts.voice,
+          input: text,
+          instructions: TTS_INSTRUCTIONS,
+          signal: controller.signal
+        });
+        if (ttsBlobCache.size >= 24) ttsBlobCache.delete(ttsBlobCache.keys().next().value);
+        ttsBlobCache.set(cacheKey, blob);
+      }
+      if (activeTTSAbort === controller) activeTTSAbort = null;
+      ui.ttsBusy = false;
+      if (ui.view === "chat") renderApp();
+      const played = await playAudio(blob, {
+        rate: Number(state.settings.rate) || 0.88,
+        onStart: markListenStarted,
+        onError: () => {}
+      });
+      if (played) return true;
+    } catch (error) {
+      if (error?.name === "AbortError") return false;
+      if (manual) showToast("TTS 大模型暂时不可用，已切换为浏览器朗读。", "warn");
+    } finally {
+      window.clearTimeout(timeout);
+      if (activeTTSAbort === controller) activeTTSAbort = null;
+      if (ui.ttsBusy) {
+        ui.ttsBusy = false;
+        if (ui.view === "chat") renderApp();
+      }
+    }
+  } else if (manual && !("speechSynthesis" in window)) {
+    showToast("当前浏览器无法朗读，请到家长中心配置 TTS 大模型。", "warn");
+  }
+
+  return speakText(text, {
     lang: "en-US",
     rate: Number(state.settings.rate) || 0.88,
     onStart: markListenStarted,
-    onError: () => {}
+    onError: () => {
+      if (manual) showToast("当前浏览器无法朗读，请到家长中心配置 TTS 大模型。", "warn");
+    }
   });
 }
 
@@ -1635,7 +1764,7 @@ async function respondToChat(userText) {
     launchConfetti(state.settings.reducedMotion);
     window.setTimeout(() => showToast("解锁新徽章：聊天小达人 💬", "success"), 500);
   }
-  window.setTimeout(() => autoSpeakMessage(assistantMessage), 180);
+  window.setTimeout(() => speakChatReply(assistantMessage), 180);
 }
 
 async function sendChatMessage(rawText) {
@@ -1644,6 +1773,7 @@ async function sendChatMessage(rawText) {
   ensureChat();
   stopListening();
   stopAudio();
+  cancelTTS();
   ui.chatListening = false;
   ui.chatInterim = "";
   ui.chatDraft = "";
@@ -1673,6 +1803,7 @@ function startChatVoice() {
     return;
   }
   if (ui.chatBusy) return;
+  cancelTTS();
   ui.chatListening = true;
   ui.chatInterim = "";
   playSfx("listen", state.settings.sound);
@@ -1727,8 +1858,8 @@ function applyMotionSetting() {
   document.documentElement.dataset.motion = state.settings.reducedMotion ? "reduced" : "full";
 }
 
-function formError(message, type = "error") {
-  const target = document.getElementById("llm-test-result");
+function formError(message, type = "error", targetId = "llm-test-result") {
+  const target = document.getElementById(targetId);
   if (!target) {
     showToast(message, type === "success" ? "success" : "warn");
     return;
@@ -1762,7 +1893,23 @@ function validateLLMFields(data) {
   if (enabled && (!baseUrl || !model)) return "启用大模型前，请先填写接口地址和模型名称。";
   if (baseUrl && !/^https?:\/\//i.test(baseUrl)) return "接口地址需要以 http:// 或 https:// 开头。";
   if (enabled && provider !== "custom" && !apiKey) return "请填写 API Key，或切换到自定义本地接口。";
+  const tts = readTTSForm(data, baseUrl, apiKey);
+  if (tts.enabled && (!tts.baseUrl || !tts.model || !tts.voice)) return "启用 TTS 大模型前，请先填写接口地址、模型和音色。";
+  if (tts.baseUrl && !/^https?:\/\//i.test(tts.baseUrl)) return "TTS 接口地址需要以 http:// 或 https:// 开头。";
+  if (tts.enabled && tts.provider !== "custom" && !tts.effectiveApiKey) return "请填写 TTS API Key，或让 TTS 与聊天模型使用同一接口以复用 Key。";
   return "";
+}
+
+function readTTSForm(data, chatBaseUrl, chatApiKey) {
+  const enabled = Boolean(data.get("ttsEnabled"));
+  const provider = String(data.get("ttsProvider") || "custom");
+  const baseUrl = String(data.get("ttsBaseUrl") || "").trim().replace(/\/+$/, "");
+  const model = String(data.get("ttsModel") || "").trim();
+  const voice = String(data.get("ttsVoice") || "").trim();
+  const apiKey = String(data.get("ttsApiKey") || "").trim();
+  const normalizedChatBase = String(chatBaseUrl || "").trim().replace(/\/+$/, "");
+  const reuseKey = baseUrl && baseUrl === normalizedChatBase ? String(chatApiKey || "").trim() : "";
+  return { enabled, provider, baseUrl, model, voice, apiKey, effectiveApiKey: apiKey || reuseKey };
 }
 
 function saveLLMSettings(form) {
@@ -1779,11 +1926,23 @@ function saveLLMSettings(form) {
     model: String(data.get("model") || "").trim(),
     apiKey: String(data.get("apiKey") || "").trim()
   };
+  const tts = readTTSForm(data, state.llm.baseUrl, state.llm.apiKey);
+  state.tts = {
+    enabled: tts.enabled,
+    provider: tts.provider,
+    baseUrl: tts.baseUrl,
+    model: tts.model,
+    voice: tts.voice,
+    apiKey: tts.apiKey
+  };
   saveState(state);
   closeModal();
   renderApp();
   playSfx("success", state.settings.sound);
-  showToast(state.llm.enabled ? "大模型陪聊已启用，去自由聊试试吧！" : "已保存，大模型陪聊暂时关闭。", "success");
+  const enabledNames = [];
+  if (state.llm.enabled) enabledNames.push("大模型聊天");
+  if (state.tts.enabled) enabledNames.push("TTS 发音");
+  showToast(enabledNames.length ? `已启用：${enabledNames.join(" + ")}，去自由聊试试吧！` : "已保存，大模型聊天与 TTS 均保持关闭。", "success");
 }
 
 async function testLLMConnection(button) {
@@ -1830,6 +1989,56 @@ async function testLLMConnection(button) {
   } finally {
     window.clearTimeout(timeout);
     ui.testingLLM = false;
+    button.disabled = false;
+    button.innerHTML = original;
+  }
+}
+
+async function testTTSConnection(button) {
+  const form = button.closest("form");
+  if (!form || ui.testingTTS) return;
+  const data = new FormData(form);
+  const chatBaseUrl = String(data.get("baseUrl") || "").trim();
+  const chatApiKey = String(data.get("apiKey") || "").trim();
+  const tts = readTTSForm(data, chatBaseUrl, chatApiKey);
+  if (!tts.baseUrl || !tts.model || !tts.voice) {
+    formError("请先填写 TTS 接口地址、模型和音色。", "error", "tts-test-result");
+    return;
+  }
+  if (tts.provider !== "custom" && !tts.effectiveApiKey) {
+    formError("请填写 TTS API Key，或与聊天模型使用同一接口以复用 Key。", "error", "tts-test-result");
+    return;
+  }
+  ui.testingTTS = true;
+  const original = button.innerHTML;
+  button.disabled = true;
+  button.innerHTML = `${icon("rotate", 17)} 正在合成试听…`;
+  formError("正在调用 TTS 大模型合成试听语音…", "info", "tts-test-result");
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 28000);
+  try {
+    const blob = await synthesizeSpeech({
+      baseUrl: tts.baseUrl,
+      apiKey: tts.effectiveApiKey,
+      model: tts.model,
+      voice: tts.voice,
+      input: "Hi! I'm Milo. Let's speak English together!",
+      instructions: TTS_INSTRUCTIONS,
+      signal: controller.signal
+    });
+    formError(`TTS 合成成功！收到 ${Math.max(1, Math.round(blob.size / 1024))} KB 音频，正在播放试听…`, "success", "tts-test-result");
+    playSfx("success", state.settings.sound);
+    playAudio(blob, { rate: Number(state.settings.rate) || 0.88 }).then((played) => {
+      if (!played) formError("TTS 合成成功，但浏览器没有自动播放；请再次点击“合成并试听一句”。", "info", "tts-test-result");
+    });
+  } catch (error) {
+    let message = error?.message || "TTS 连接失败";
+    if (error?.name === "AbortError") message = "TTS 请求超时（28 秒），请检查网络、接口地址或代理。";
+    else if (/Failed to fetch|NetworkError|Load failed/i.test(message)) message = "无法连接 TTS：请检查网络、接口地址，或该服务是否允许浏览器跨域（CORS）。";
+    formError(message, "error", "tts-test-result");
+  } finally {
+    window.clearTimeout(timeout);
+    ui.testingTTS = false;
     button.disabled = false;
     button.innerHTML = original;
   }
@@ -1886,6 +2095,8 @@ async function installApp() {
 }
 
 function resetAllProgress() {
+  cancelTTS();
+  stopAudio();
   state = resetState();
   ui.activeUnitId = null;
   ui.unitTab = "words";
@@ -1896,9 +2107,11 @@ function resetAllProgress() {
   ui.chatListening = false;
   ui.chatInterim = "";
   ui.chatBusy = false;
+  ui.ttsBusy = false;
   ui.chatDraft = "";
   ui.pendingChatPrompt = null;
   ui.onboardingShown = false;
+  ui.testingTTS = false;
   applyMotionSetting();
   closeModal();
   navigate("home");
@@ -2196,7 +2409,7 @@ function handleClick(event) {
       const message = state.chatHistory[Number(target.dataset.index)];
       if (!message) break;
       if (message.audio) playAsset(message.audio, { label: "Milo 的招呼" });
-      else speakSample(message.en);
+      else speakChatReply(message, { manual: true });
       break;
     }
     case "chat-suggestion":
@@ -2214,6 +2427,8 @@ function handleClick(event) {
       });
       break;
     case "confirm-clear-chat":
+      cancelTTS();
+      stopAudio();
       state.chatHistory = [];
       saveState(state);
       closeModal();
@@ -2229,12 +2444,15 @@ function handleClick(event) {
       renderSettingsModal();
       break;
     case "toggle-key": {
-      const input = document.getElementById("llm-api-key");
+      const input = target.closest(".secret-input")?.querySelector("input") || document.getElementById("llm-api-key");
       if (input) input.type = input.type === "password" ? "text" : "password";
       break;
     }
     case "test-llm":
       testLLMConnection(target);
+      break;
+    case "test-tts":
+      testTTSConnection(target);
       break;
     case "reset-progress":
       openConfirm({
@@ -2301,6 +2519,16 @@ function handleChange(event) {
     const modelInput = form?.querySelector('[name="model"]');
     if (baseInput) baseInput.value = preset.baseUrl || "";
     if (modelInput) modelInput.value = preset.model || "";
+  }
+  if (event.target.name === "ttsProvider" && event.target.closest('form[data-form="settings-ai"]')) {
+    const preset = ttsProviders[event.target.value] || ttsProviders.custom;
+    const form = event.target.closest("form");
+    const baseInput = form?.querySelector('[name="ttsBaseUrl"]');
+    const modelInput = form?.querySelector('[name="ttsModel"]');
+    const voiceInput = form?.querySelector('[name="ttsVoice"]');
+    if (baseInput) baseInput.value = preset.baseUrl || "";
+    if (modelInput) modelInput.value = preset.model || "";
+    if (voiceInput) voiceInput.value = preset.voice || "";
   }
 }
 
