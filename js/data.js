@@ -597,8 +597,54 @@ export const ttsProviders = {
 };
 
 export const ttsVoices = [
-  "coral", "alloy", "ash", "ballad", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"
+  "coral", "alloy", "ash", "ballad", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse",
+  "English_Kind-heartedGirl", "female-shaonv", "female-tianmei"
 ];
+
+export const sttProviders = {
+  openai: {
+    label: "OpenAI STT",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4o-mini-transcribe",
+    language: "en"
+  },
+  custom: {
+    label: "自定义 OpenAI 兼容 STT",
+    baseUrl: "",
+    model: "whisper-1",
+    language: "en"
+  }
+};
+
+export const sttLanguages = [
+  { value: "en", label: "英语（en）" },
+  { value: "auto", label: "自动检测" },
+  { value: "zh", label: "中文（zh）" }
+];
+
+const baseAudioTextMap = {
+  "welcome.mp3": "Hi! I'm Milo. Welcome to Milo's English Planet. Take a deep breath. Speak loud and proud. Let's talk, play, and shine!",
+  "chat-open.mp3": "Hi! I'm Milo. What would you like to talk about today? Animals, space, food, or anything you like?",
+  "reward.mp3": "Wow! You earned a shiny star. I'm so proud of you. Keep speaking, keep shining!",
+  "phonics-blend.mp3": "Let's blend the sounds. c-a-t, cat. m-a-p, map. b-e-d, bed. You can do it!",
+  "phonics-cat.mp3": "c-a-t, cat.",
+  "phonics-map.mp3": "m-a-p, map.",
+  "phonics-bed.mp3": "b-e-d, bed.",
+  "phonics-sun.mp3": "s-u-n, sun.",
+  "phonics-fish.mp3": "f-i-sh, fish.",
+  "u1-greet.mp3": "Hello! Hi! Good morning! What's your name? My name is Lily. Nice to meet you.",
+  "u1-feelings.mp3": "How are you? I'm happy. I'm excited. I'm okay. How are you today?",
+  "u2-fruit.mp3": "apple, banana, orange, grapes, watermelon, mango.",
+  "u2-yum.mp3": "I like apples. Yum! Do you like bananas? Yes, I do. No, I don't.",
+  "u3-animals.mp3": "elephant, giraffe, monkey, lion, panda, penguin.",
+  "u3-see.mp3": "I can see a panda. It is big and cute. What can you see?",
+  "u4-routine.mp3": "wake up, brush my teeth, eat breakfast, go to school, read a book, go to bed.",
+  "u4-routine-sentence.mp3": "I wake up. I brush my teeth. I eat breakfast. I go to school.",
+  "u5-weather.mp3": "sunny, cloudy, rainy, windy, snowy, rainbow.",
+  "u5-weather-sentence.mp3": "It is sunny today. It is rainy. I like windy days.",
+  "u6-party.mp3": "cake, balloon, gift, candle, party, birthday.",
+  "u6-party-sentence.mp3": "Happy birthday! This gift is for you. Thank you! Let's eat cake."
+};
 
 export const dailyPhrases = [
   { en: "Speak loud. Shine bright!", zh: "大声说，闪闪发光！", emoji: "🌟" },
@@ -607,3 +653,10 @@ export const dailyPhrases = [
   { en: "Listen, smile, and try again!", zh: "认真听，微微笑，再试一次！", emoji: "😄" },
   { en: "Your voice is a superpower!", zh: "你的声音就是超能力！", emoji: "🎙️" }
 ];
+
+export const audioTextMap = {
+  ...baseAudioTextMap,
+  ...Object.fromEntries(
+    dialogues.flatMap((dialogue) => dialogue.turns.map((turn) => [turn.audio, turn.milo]))
+  )
+};

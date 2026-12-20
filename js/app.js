@@ -1,15 +1,17 @@
 import {
-  units, phonics, dialogues, quickTopics, badges, dailyMissions, providers, ttsProviders, ttsVoices, dailyPhrases
+  units, phonics, dialogues, quickTopics, badges, dailyMissions, providers, ttsProviders, ttsVoices,
+  sttProviders, sttLanguages, dailyPhrases
 } from "./data.js";
 import { icon } from "./icons.js";
 import {
   loadState, saveState, resetState, escapeHtml, normalizeText, shuffle, dayOfYear,
   levelFromXp, levelProgress, assetUrl, addStars, recordDaily, awardBadge, addWordsToBook,
   matchesGroups, similarityScore, stopAudio, playAudio, speakText, speechSupported,
-  stopListening, startListening, playSfx, launchConfetti, showToast, openModal, closeModal,
+  stopListening, startListening, recordingSupported, startRecording, stopRecording, cancelRecording,
+  playSfx, launchConfetti, showToast, openModal, closeModal,
   todayKey
 } from "./core.js";
-import { makeLocalReply, buildSystemPrompt, askLLM, synthesizeSpeech } from "./chat.js";
+import { makeLocalReply, buildSystemPrompt, askLLM, synthesizeSpeech, transcribeSpeech } from "./chat.js";
 
 let state = loadState();
 const ui = {
@@ -30,10 +32,14 @@ const ui = {
   settingsTab: "learning",
   testingLLM: false,
   testingTTS: false,
+  testingSTT: false,
+  sttTestRecording: false,
+  sttTestAbort: null,
   installPrompt: null,
   onboardingShown: false,
   lastRewardKey: ""
 };
+let activeVoiceSession = null;
 
 function currentUnit() {
   return units.find((unit) => unit.id === ui.activeUnitId) || null;
@@ -378,14 +384,14 @@ function renderPracticeCard({ key, target, zh, groups, title, subtitle, actionLa
           ${icon("mic", 25)}
         </button>
         <div class="practice-copy">
-          <strong>${listening ? "Milo 正在认真听…" : status === "success" ? "说得真棒！" : status === "try" ? "快接近啦，再试一次！" : "点一下麦克风，大声读出来"}</strong>
-          <p data-practice-live>${escapeHtml(listening ? "请用自然的声音说英语…" : heard ? `我听到：${heard}` : message || "不用追求完美，敢开口就是进步。")}</p>
+          <strong>${listening ? (heard.includes("识别") ? "正在用 STT 大模型识别…" : "Milo 正在认真听…") : status === "success" ? "说得真棒！" : status === "try" ? "快接近啦，再试一次！" : "点一下麦克风，大声读出来"}</strong>
+          <p data-practice-live>${escapeHtml(listening ? (heard || "请用自然的声音说英语…") : heard ? `我听到：${heard}` : message || "不用追求完美，敢开口就是进步。")}</p>
         </div>
         <button class="btn btn-soft btn-small" data-action="self-report-practice" data-key="${escapeHtml(key)}" data-target="${escapeHtml(target)}" data-zh="${escapeHtml(zh)}" data-groups="${escapeHtml(JSON.stringify(groups))}" type="button">${actionLabel}</button>
       </div>
       ${status === "success" ? `<div class="practice-feedback success">${icon("check", 18)} <span>${escapeHtml(message || "我听清楚啦！继续保持这样清楚、自信的声音。")}</span></div>` : ""}
       ${status === "try" ? `<div class="practice-feedback try">${icon("rotate", 18)} <span>${escapeHtml(message || "可以再听一遍示范，然后慢慢说。")}</span></div>` : ""}
-      ${!speechSupported() ? `<p class="support-note">${icon("info", 14)} 当前浏览器不支持语音识别，可以使用 Chrome / Edge，或点“${actionLabel}”继续学习。</p>` : ""}
+      ${!voiceInputSupported() ? `<p class="support-note">${icon("info", 14)} ${sttReady() ? "当前浏览器不支持麦克风录音，请使用 Chrome / Edge / Safari" : "当前浏览器不支持语音识别，可以使用 Chrome / Edge"}，或点“${actionLabel}”继续学习。</p>` : ""}
     </div>`;
 }
 
@@ -738,9 +744,9 @@ function renderDialogue(dialogue) {
                   <span class="mic-rings"></span>${icon("mic", 30)}
                 </button>
                 <div class="mic-copy">
-                  <strong>${ds.listening ? "我在认真听你说…" : "点一下麦克风，大声说英语"}</strong>
-                  <p data-live-transcript>${escapeHtml(ds.listening ? (ds.interim || "请用自然的声音说出来…") : "紧张也没关系，先深呼吸，再慢慢说。")}</p>
-                  ${!speechSupported() ? `<small class="support-note">${icon("info", 13)} 此浏览器不支持语音识别，可以点下面的回应按钮继续。</small>` : ""}
+                  <strong>${ds.listening ? (ds.interim.includes("识别") ? "正在用 STT 大模型识别…" : "我在认真听你说…") : "点一下麦克风，大声说英语"}</strong>
+                  <p data-live-transcript>${escapeHtml(ds.listening ? (ds.interim || (sttReady() ? "请说英语，说完再点一次麦克风结束。" : "请用自然的声音说出来…")) : "紧张也没关系，先深呼吸，再慢慢说。")}</p>
+                  ${!voiceInputSupported() ? `<small class="support-note">${icon("info", 13)} ${sttReady() ? "此浏览器不支持麦克风录音" : "此浏览器不支持语音识别"}，可以点下面的回应按钮继续。</small>` : ""}
                 </div>
               </div>
             </div>`}
@@ -800,23 +806,45 @@ function ttsReady() {
   );
 }
 
+function sttResolvedConfig() {
+  const stt = state.stt || {};
+  const baseUrl = String(stt.baseUrl || "").replace(/\/+$/, "");
+  const llmBaseUrl = String(state.llm?.baseUrl || "").replace(/\/+$/, "");
+  const apiKey = stt.apiKey || (baseUrl && baseUrl === llmBaseUrl ? state.llm?.apiKey : "");
+  return { ...stt, baseUrl, apiKey };
+}
+
+function sttReady() {
+  const stt = sttResolvedConfig();
+  return Boolean(
+    stt.enabled && stt.baseUrl && stt.model &&
+    (stt.apiKey || stt.provider === "custom")
+  );
+}
+
+function voiceInputSupported() {
+  return (sttReady() && recordingSupported()) || speechSupported();
+}
+
 function chatStatusLabel() {
+  const voiceLabel = ttsReady() ? state.tts.model : "浏览器 TTS";
+  const listenLabel = sttReady() ? state.stt.model : "浏览器识别";
   if (llmReady()) {
     const provider = providers[state.llm.provider]?.label || state.llm.provider;
     return {
       label: `${provider} 大模型已连接`,
-      sub: `聊天 ${state.llm.model} · 发音 ${ttsReady() ? state.tts.model : "浏览器 TTS"}`,
+      sub: `聊天 ${state.llm.model} · 发音 ${voiceLabel} · 识别 ${listenLabel}`,
       tone: "online"
     };
   }
-  if (ttsReady()) {
+  if (ttsReady() || sttReady()) {
     return {
-      label: "TTS 大模型发音已连接",
-      sub: `离线聊天 · 发音 ${state.tts.model}`,
+      label: ttsReady() ? "TTS 大模型发音已连接" : "STT 大模型识别已连接",
+      sub: `离线聊天 · 发音 ${voiceLabel} · 识别 ${listenLabel}`,
       tone: "online"
     };
   }
-  return { label: "离线陪聊模式", sub: "无需密钥也能聊 · 可接入大模型与 TTS", tone: "local" };
+  return { label: "离线陪聊模式", sub: "无需密钥也能聊 · 可接入聊天、TTS 与 STT 大模型", tone: "local" };
 }
 
 function renderChatMessage(message, index) {
@@ -850,7 +878,7 @@ function renderChatMessage(message, index) {
 function renderChat() {
   ensureChat();
   const status = chatStatusLabel();
-  const lastAssistant = [...state.chatHistory].reverse().find((message) => message.role === "assistant");
+  const chatTranscribing = ui.chatListening && ui.chatInterim.includes("识别");
   return `
     <div class="page chat-page">
       <div class="chat-layout">
@@ -886,7 +914,7 @@ function renderChat() {
           <header class="chat-panel-head">
             <div class="chat-head-person">
               <span class="mini-avatar"><img src="./public/images/mascot-avatar.webp" alt="" onerror="this.src='./public/images/hero-milo.webp'" /></span>
-              <div><strong>Milo</strong><span class="chat-live-status"><i></i>${ui.chatBusy ? "正在组织语言…" : ui.ttsBusy ? "正在用 TTS 大模型发音…" : ui.chatListening ? "正在听你说…" : "随时准备好和你聊天"}</span></div>
+              <div><strong>Milo</strong><span class="chat-live-status"><i></i>${ui.chatBusy ? "正在组织语言…" : ui.ttsBusy ? "正在用 TTS 大模型发音…" : ui.chatListening ? (chatTranscribing ? "正在用 STT 大模型识别…" : "正在听你说…") : "随时准备好和你聊天"}</span></div>
             </div>
             <div class="chat-head-actions">
               <button class="icon-button soft" data-action="play-chat-open" type="button" aria-label="播放 Milo 的招呼">${icon("volume", 18)}</button>
@@ -904,7 +932,7 @@ function renderChat() {
           </div>
           <div class="chat-listening-bar ${ui.chatListening ? "is-visible" : ""}">
             <span class="listening-wave"><i></i><i></i><i></i><i></i><i></i></span>
-            <div><strong>我在认真听…</strong><p data-chat-interim>${escapeHtml(ui.chatInterim || "请用英语或中文说出你的想法")}</p></div>
+            <div><strong>${chatTranscribing ? "正在识别…" : "我在认真听…"}</strong><p data-chat-interim>${escapeHtml(ui.chatInterim || "请用英语或中文说出你的想法")}</p></div>
           </div>
           <form class="chat-composer" data-form="chat">
             <button class="composer-mic ${ui.chatListening ? "is-listening" : ""}" data-action="chat-mic" type="button" aria-label="${ui.chatListening ? "停止语音输入" : "开始语音输入"}">${icon("mic", 24)}</button>
@@ -915,7 +943,7 @@ function renderChat() {
             <button class="composer-send" type="submit" aria-label="发送消息" ${ui.chatBusy ? "disabled" : ""}>${icon("send", 20)}</button>
           </form>
           <div class="composer-hint">
-            <span>${icon("mic", 13)} 点麦克风说英语，或直接输入文字</span>
+            <span>${icon("mic", 13)} ${sttReady() ? "点麦克风录音，STT 大模型会识别" : "点麦克风说英语，或直接输入文字"}</span>
             <span>${icon("shield", 13)} 不要输入真实个人信息</span>
           </div>
         </section>
@@ -1200,6 +1228,7 @@ function renderSettingsModal() {
   } else if (tab === "ai") {
     const llm = state.llm;
     const tts = state.tts || ttsProviders.openai;
+    const stt = state.stt || sttProviders.openai;
     content = `
       <form class="settings-form" data-form="settings-ai">
         <div class="ai-info-banner">
@@ -1224,8 +1253,8 @@ function renderSettingsModal() {
         <div id="llm-test-result" class="test-result" aria-live="polite"></div>
 
         <div class="settings-divider"></div>
-        <div class="settings-section-title"><span>${icon("volume", 19)}</span><div><h3>AI 语音发音（TTS 大模型）</h3><p>为自由聊天的每一条 Milo 回复合成自然语音；固定课程与情景对话仍使用已内置的高质量配音。</p></div></div>
-        <label class="toggle-row ai-toggle tts-toggle"><div><strong>使用 TTS 大模型朗读聊天回复</strong><small>开启后调用 OpenAI 兼容 <code>/audio/speech</code> 接口；关闭或失败时回退浏览器朗读</small></div><input name="ttsEnabled" type="checkbox" ${tts.enabled ? "checked" : ""} /><span class="toggle-ui"></span></label>
+        <div class="settings-section-title"><span>${icon("volume", 19)}</span><div><h3>AI 语音发音（TTS 大模型）</h3><p>为自由聊天、逐词示范、句型示范等动态语音合成自然发音；固定课程和情景台词仍使用已内置的高质量配音。</p></div></div>
+        <label class="toggle-row ai-toggle tts-toggle"><div><strong>使用 TTS 大模型朗读动态语音</strong><small>开启后调用 OpenAI 兼容 <code>/audio/speech</code> 接口；关闭或失败时回退浏览器朗读</small></div><input name="ttsEnabled" type="checkbox" ${tts.enabled ? "checked" : ""} /><span class="toggle-ui"></span></label>
         <div class="form-grid two">
           <label class="form-field"><span>TTS 服务商</span><select name="ttsProvider">${Object.entries(ttsProviders).map(([id, item]) => `<option value="${id}" ${tts.provider === id ? "selected" : ""}>${item.label}</option>`).join("")}</select></label>
           <label class="form-field"><span>TTS 模型</span><input name="ttsModel" type="text" value="${escapeHtml(tts.model)}" placeholder="例如 gpt-4o-mini-tts" autocomplete="off" /></label>
@@ -1247,6 +1276,30 @@ function renderSettingsModal() {
           <span>试听文本：Hi! I'm Milo. Let's speak English together!</span>
         </div>
 
+        <div class="settings-divider"></div>
+        <div class="settings-section-title"><span>${icon("mic", 19)}</span><div><h3>AI 语音识别（STT 大模型）</h3><p>全站跟读练习、情景对话和自由聊天的麦克风输入都会优先录制并发送到 STT 模型识别。</p></div></div>
+        <label class="toggle-row ai-toggle stt-toggle"><div><strong>使用 STT 大模型识别孩子的语音</strong><small>开启后调用 OpenAI 兼容 <code>/audio/transcriptions</code> 接口；未开启时回退浏览器语音识别</small></div><input name="sttEnabled" type="checkbox" ${stt.enabled ? "checked" : ""} /><span class="toggle-ui"></span></label>
+        <div class="form-grid two">
+          <label class="form-field"><span>STT 服务商</span><select name="sttProvider">${Object.entries(sttProviders).map(([id, item]) => `<option value="${id}" ${stt.provider === id ? "selected" : ""}>${item.label}</option>`).join("")}</select></label>
+          <label class="form-field"><span>STT 模型</span><input name="sttModel" type="text" value="${escapeHtml(stt.model)}" placeholder="例如 gpt-4o-mini-transcribe" autocomplete="off" /></label>
+        </div>
+        <div class="form-grid two">
+          <label class="form-field"><span>识别语言</span><select name="sttLanguage">${sttLanguages.map((item) => `<option value="${item.value}" ${stt.language === item.value ? "selected" : ""}>${item.label}</option>`).join("")}</select></label>
+          <label class="form-field"><span>STT 接口地址（OpenAI 兼容）</span><input name="sttBaseUrl" type="url" value="${escapeHtml(stt.baseUrl)}" placeholder="https://api.openai.com/v1" autocomplete="off" /></label>
+        </div>
+        <label class="form-field"><span>STT API Key <small>留空时，同接口会自动复用聊天模型 Key</small></span>
+          <div class="secret-input"><input id="stt-api-key" name="sttApiKey" type="password" value="${escapeHtml(stt.apiKey || "")}" placeholder="可留空或填写独立密钥" autocomplete="off" /><button data-action="toggle-key" type="button" aria-label="显示或隐藏 STT API Key">${icon("eye", 18)}</button></div>
+        </label>
+        <div class="ai-notes">
+          <p>${icon("sparkles", 15)} 支持 <code>gpt-4o-mini-transcribe</code>、<code>whisper-1</code> 以及 LiteLLM 等兼容代理的转写模型；英语学习建议使用英语（en）。</p>
+          <p>${icon("shield", 15)} 启用后，孩子点击麦克风说出的录音会发送到所填 STT 接口；录音仅在内存中用于本次识别，不写入聊天记录。</p>
+        </div>
+        <div id="stt-test-result" class="test-result" aria-live="polite"></div>
+        <div class="tts-test-row stt-test-row">
+          <button class="btn btn-soft btn-small" data-action="test-stt" type="button">${icon("mic", 17)} 录制并测试识别</button>
+          <span>点击后说一句：Hello! I'm learning English. 再点一次结束并识别。</span>
+        </div>
+
         <div class="settings-footer">
           <button class="btn btn-soft" data-action="test-llm" type="button">${icon("zap", 17)} 测试聊天连接</button>
           <button class="btn btn-primary" type="submit">${icon("check", 18)} 保存并启用</button>
@@ -1261,8 +1314,8 @@ function renderSettingsModal() {
         </div>
         <div class="privacy-grid">
           <div><span>${icon("cloud", 20)}</span><strong>学习进度</strong><p>星星、徽章、单词本、学习记录和聊天历史都保存在当前浏览器的 localStorage。</p></div>
-          <div><span>${icon("mic", 20)}</span><strong>语音识别</strong><p>麦克风语音由浏览器提供的 Web Speech 能力识别；应用本身不上传录音。</p></div>
-          <div><span>${icon("bot", 20)}</span><strong>大模型聊天与 TTS</strong><p>只有主动开启后，聊天文字才会发送到对话模型；启用 TTS 后，Milo 的回复文本会发送到所填 TTS 服务商合成语音。</p></div>
+          <div><span>${icon("mic", 20)}</span><strong>语音识别与 STT</strong><p>未开启 STT 时由浏览器 Web Speech 识别；启用 STT 后，麦克风录音会发送到所填 STT 服务商转写，不写入聊天记录。</p></div>
+          <div><span>${icon("bot", 20)}</span><strong>大模型聊天、TTS 与 STT</strong><p>只有主动开启后，聊天文字才会发送到对话模型、回复文本才会发送到 TTS；启用 STT 时录音才会发送到识别服务。</p></div>
           <div><span>${icon("heart", 20)}</span><strong>使用建议</strong><p>建议家长陪伴二年级孩子使用，每次 10–15 分钟；如遇网络或识别问题，可点击回应按钮继续学习。</p></div>
         </div>
         <div class="privacy-actions">
@@ -1272,7 +1325,7 @@ function renderSettingsModal() {
         </div>
         <div class="parent-tip-box">
           <strong>${icon("info", 17)} 一个真实的语音小提示</strong>
-          <p>推荐使用最新版 Chrome、Edge 或 Safari。语音识别由浏览器提供；自由聊天可使用 TTS 大模型发音，失败时自动回退浏览器系统语音。没有麦克风时，也可以使用回应按钮和“大声读过啦”继续学习。</p>
+          <p>推荐使用最新版 Chrome、Edge 或 Safari。全站语音输入可使用 STT 大模型识别，动态朗读可使用 TTS 大模型；固定课程仍使用预制音频。STT/TTS 失败时会自动回退浏览器能力，没有麦克风时也可以使用回应按钮和“大声读过啦”继续学习。</p>
         </div>
         <div class="settings-footer single">
           <button class="btn btn-ghost-danger" data-action="reset-progress" type="button">${icon("trash", 17)} 重置全部学习进度</button>
@@ -1332,12 +1385,18 @@ function playAsset(file, options = {}) {
   });
 }
 
-function speakSample(text, options = {}) {
+async function speakSample(text, options = {}) {
   cancelTTS();
   playSfx("tap", state.settings.sound);
+  const lang = options.lang || "en-US";
+  const rate = options.rate || Number(state.settings.rate) || 0.88;
+  if (ttsReady() && String(lang).toLowerCase().startsWith("en")) {
+    const played = await playTTSModel(text, { manual: true, rate, onStart: markListenStarted });
+    if (played) return true;
+  }
   return speakText(text, {
-    lang: options.lang || "en-US",
-    rate: options.rate || Number(state.settings.rate) || 0.88,
+    lang,
+    rate,
     onStart: () => markListenStarted(),
     onError: () => showToast("当前浏览器暂时无法朗读，请检查系统语音设置。", "warn")
   });
@@ -1378,21 +1437,50 @@ function startPracticeFromButton(button) {
   const { key, target, zh } = button.dataset;
   let groups = [];
   try { groups = JSON.parse(button.dataset.groups || "[]"); } catch { groups = []; }
-  if (!speechSupported()) {
-    ui.practice = { key, status: "try", heard: "", score: 0, message: "当前浏览器不支持语音识别，可以换用 Chrome / Edge，或点击“我大声读过啦”继续。" };
-    showToast("当前浏览器不支持语音识别，可以使用旁边的大声读过按钮。", "warn");
+  if (ui.practice.status === "listening" && ui.practice.key === key) {
+    if (ui.practice.heard.includes("识别")) {
+      cancelVoiceInput();
+      ui.practice = { key, status: "try", heard: "", score: 0, message: "已取消识别，可以再点麦克风重新说一次。" };
+      renderApp();
+      return;
+    }
+    finishVoiceInput();
+    if (sttReady() && recordingSupported()) ui.practice.heard = "正在用 STT 大模型识别…";
     renderApp();
     return;
   }
-  ui.practice = { key, status: "listening", heard: "", score: 0, message: "" };
+  if (ui.practice.status === "listening") cancelVoiceInput();
+  if (!voiceInputSupported()) {
+    const message = sttReady()
+      ? "当前浏览器不支持麦克风录音，请使用 Chrome / Edge / Safari，或点击“我大声读过啦”继续。"
+      : "当前浏览器不支持语音识别，可以换用 Chrome / Edge，或点击“我大声读过啦”继续。";
+    ui.practice = { key, status: "try", heard: "", score: 0, message };
+    showToast(message, "warn");
+    renderApp();
+    return;
+  }
+  ui.practice = {
+    key,
+    status: "listening",
+    heard: sttReady() && recordingSupported() ? "请说英语，说完再点一次麦克风结束。" : "",
+    score: 0,
+    message: ""
+  };
   playSfx("listen", state.settings.sound);
   renderApp();
-  startListening({
+  startVoiceInput({
     onStart: () => {
       const live = document.querySelector("[data-practice-live]");
-      if (live) live.textContent = "请用自然的声音说英语…";
+      if (live) live.textContent = sttReady() && recordingSupported() ? "请说英语，说完再点一次麦克风结束。" : "请用自然的声音说英语…";
     },
     onInterim: (text) => {
+      if (text === "正在识别…") {
+        ui.practice.heard = "正在用 STT 大模型识别…";
+        const live = document.querySelector("[data-practice-live]");
+        if (live) live.textContent = ui.practice.heard;
+        return;
+      }
+      ui.practice.heard = text;
       const live = document.querySelector("[data-practice-live]");
       if (live) live.textContent = `我听到：${text}…`;
     },
@@ -1418,8 +1506,14 @@ function startPracticeFromButton(button) {
         ? "麦克风权限没有打开。请在浏览器地址栏允许麦克风，或使用回应按钮继续。"
         : code === "no-speech"
           ? "我没有听清，再靠近麦克风大声试一次吧。"
+          : code === "no-microphone"
+            ? event.message || "没有检测到麦克风，请检查设备连接。"
+            : code === "mic-busy"
+              ? event.message || "麦克风正被其他应用占用，请关闭占用后重试。"
+              : code === "stt-error"
+                ? event.message || "STT 大模型暂时不可用，请检查设置，或点“我大声读过啦”继续。"
           : code === "unsupported"
-            ? "当前浏览器不支持语音识别，请使用 Chrome / Edge，或点“我大声读过啦”。"
+            ? event.message || "当前浏览器不支持语音输入，请使用 Chrome / Edge，或点“我大声读过啦”。"
             : "语音识别暂时走神了，再试一次，或者点“我大声读过啦”。";
       ui.practice = { key, status: "try", heard: "", score: 0, message };
       showToast(message, "warn");
@@ -1533,25 +1627,37 @@ function startDialogueListening() {
   const ds = ui.dialogue;
   if (!dialogue || !ds) return;
   if (ds.listening) {
-    stopListening();
-    ds.listening = false;
+    if (ds.interim.includes("识别")) {
+      cancelVoiceInput();
+      ds.listening = false;
+      ds.interim = "";
+      ds.feedback = null;
+      renderApp();
+      return;
+    }
+    finishVoiceInput();
+    if (sttReady() && recordingSupported()) ds.interim = "正在用 STT 大模型识别…";
     renderApp();
     return;
   }
-  if (!speechSupported()) {
-    showToast("当前浏览器不支持语音识别，可以点下面的回应按钮继续。", "warn");
+  if (!voiceInputSupported()) {
+    showToast(sttReady() ? "当前浏览器不支持麦克风录音，可以点下面的回应按钮继续。" : "当前浏览器不支持语音识别，可以点下面的回应按钮继续。", "warn");
     return;
   }
   ds.listening = true;
-  ds.interim = "";
+  ds.interim = sttReady() && recordingSupported() ? "请说英语，说完再点一次麦克风结束。" : "";
   ds.feedback = null;
   playSfx("listen", state.settings.sound);
   renderApp();
-  startListening({
-    onInterim: (text) => {
-      ds.interim = text;
+  startVoiceInput({
+    onStart: () => {
       const live = document.querySelector("[data-live-transcript]");
-      if (live) live.textContent = `我听到：${text}…`;
+      if (live) live.textContent = sttReady() && recordingSupported() ? "请说英语，说完再点一次麦克风结束。" : "请用自然的声音说英语…";
+    },
+    onInterim: (text) => {
+      ds.interim = text === "正在识别…" ? "正在用 STT 大模型识别…" : text;
+      const live = document.querySelector("[data-live-transcript]");
+      if (live) live.textContent = text === "正在识别…" ? ds.interim : `我听到：${text}…`;
     },
     onResult: (transcript) => {
       ds.listening = false;
@@ -1569,7 +1675,15 @@ function startDialogueListening() {
         ? "麦克风权限还没有打开。请在浏览器地址栏允许麦克风，或直接点下面的回应按钮。"
         : code === "no-speech"
           ? "我没有听清，再靠近麦克风大声说一次吧。"
-          : "语音识别暂时走神了，可以再试一次，或点下面的回应按钮。";
+          : code === "no-microphone"
+            ? event.message || "没有检测到麦克风，请检查设备连接。"
+            : code === "mic-busy"
+              ? event.message || "麦克风正被其他应用占用，请关闭占用后重试。"
+              : code === "stt-error"
+                ? event.message || "STT 大模型暂时不可用，请检查设置，或点下面的回应按钮继续。"
+                : code === "unsupported"
+                  ? event.message || "当前浏览器不支持语音输入，请点下面的回应按钮继续。"
+                  : "语音识别暂时走神了，可以再试一次，或点下面的回应按钮。";
       dialogueWrong(message);
     },
     onEnd: () => {
@@ -1648,55 +1762,172 @@ function cancelTTS() {
   ui.ttsBusy = false;
 }
 
+async function playTTSModel(text, options = {}) {
+  const { manual = false, rate = Number(state.settings.rate) || 0.88, onStart = markListenStarted } = options;
+  if (!ttsReady() || !text) return false;
+  cancelTTS();
+  const tts = ttsResolvedConfig();
+  const controller = new AbortController();
+  activeTTSAbort = controller;
+  const timeout = window.setTimeout(() => controller.abort(), 32000);
+  const cacheKey = `${tts.baseUrl}|${tts.model}|${tts.voice}|${text}`;
+  ui.ttsBusy = true;
+  if (ui.view === "chat") renderApp();
+  try {
+    let blob = ttsBlobCache.get(cacheKey);
+    if (!blob) {
+      blob = await synthesizeSpeech({
+        baseUrl: tts.baseUrl,
+        apiKey: tts.apiKey,
+        model: tts.model,
+        voice: tts.voice,
+        input: text,
+        instructions: TTS_INSTRUCTIONS,
+        signal: controller.signal
+      });
+      if (ttsBlobCache.size >= 24) ttsBlobCache.delete(ttsBlobCache.keys().next().value);
+      ttsBlobCache.set(cacheKey, blob);
+    }
+    if (activeTTSAbort === controller) activeTTSAbort = null;
+    ui.ttsBusy = false;
+    if (ui.view === "chat") renderApp();
+    return await playAudio(blob, {
+      rate,
+      onStart,
+      onError: () => {}
+    });
+  } catch (error) {
+    if (error?.name === "AbortError") return false;
+    if (manual) showToast("TTS 大模型暂时不可用，已切换为浏览器朗读。", "warn");
+    return false;
+  } finally {
+    window.clearTimeout(timeout);
+    if (activeTTSAbort === controller) activeTTSAbort = null;
+    if (ui.ttsBusy) {
+      ui.ttsBusy = false;
+      if (ui.view === "chat") renderApp();
+    }
+  }
+}
+
+function voiceErrorEvent(error) {
+  const name = error?.name || "";
+  if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+    return { error: "not-allowed", message: sttErrorMessage(error) };
+  }
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return { error: "no-microphone", message: sttErrorMessage(error) };
+  }
+  if (name === "NotReadableError") {
+    return { error: "mic-busy", message: sttErrorMessage(error) };
+  }
+  if (name === "UnsupportedError") {
+    return { error: "unsupported", message: sttErrorMessage(error) };
+  }
+  return { error: "stt-error", message: sttErrorMessage(error) };
+}
+
+function startVoiceInput(options = {}) {
+  cancelVoiceInput();
+  if (sttReady() && recordingSupported()) {
+    const session = {
+      mode: "stt",
+      cancelled: false,
+      controller: new AbortController()
+    };
+    activeVoiceSession = session;
+    const config = sttResolvedConfig();
+    startRecording({
+      timeout: options.timeout || 14000,
+      onStart: () => {
+        if (!session.cancelled) options.onStart?.();
+      },
+      onStop: async ({ blob, mimeType }) => {
+        if (session.cancelled) return;
+        options.onInterim?.("正在识别…");
+        try {
+          const transcript = await transcribeSpeech({
+            baseUrl: config.baseUrl,
+            apiKey: config.apiKey,
+            model: config.model,
+            language: config.language,
+            blob,
+            filename: `milo-speech.${mimeExtension(mimeType)}`,
+            signal: session.controller.signal
+          });
+          if (!session.cancelled) options.onResult?.(transcript, [transcript]);
+        } catch (error) {
+          if (!session.cancelled) options.onError?.(voiceErrorEvent(error));
+        } finally {
+          if (activeVoiceSession === session) activeVoiceSession = null;
+          if (!session.cancelled) options.onEnd?.();
+        }
+      },
+      onError: (error) => {
+        if (session.cancelled) return;
+        if (activeVoiceSession === session) activeVoiceSession = null;
+        options.onError?.(voiceErrorEvent(error));
+        options.onEnd?.();
+      }
+    }).catch((error) => {
+      if (session.cancelled) return;
+      if (activeVoiceSession === session) activeVoiceSession = null;
+      options.onError?.(voiceErrorEvent(error));
+      options.onEnd?.();
+    });
+    return true;
+  }
+  if (speechSupported()) {
+    const session = { mode: "browser", cancelled: false };
+    activeVoiceSession = session;
+    return startListening({
+      ...options,
+      onEnd: (text) => {
+        if (activeVoiceSession === session) activeVoiceSession = null;
+        options.onEnd?.(text);
+      }
+    });
+  }
+  options.onError?.({ error: "unsupported", message: "当前浏览器不支持语音输入。" });
+  options.onEnd?.();
+  return false;
+}
+
+function finishVoiceInput() {
+  if (!activeVoiceSession) return;
+  if (activeVoiceSession.mode === "stt") stopRecording();
+  else stopListening();
+}
+
+function cancelVoiceInput() {
+  const session = activeVoiceSession;
+  if (!session) {
+    cancelRecording();
+    stopListening();
+    return;
+  }
+  session.cancelled = true;
+  if (session.mode === "stt") {
+    session.controller?.abort();
+    cancelRecording();
+  } else {
+    stopListening();
+  }
+  activeVoiceSession = null;
+}
+
 async function speakChatReply(message, options = {}) {
   const { manual = false } = options;
   const text = message?.en;
   if (!text || (!state.settings.sound && !manual)) return false;
 
   if (ttsReady()) {
-    cancelTTS();
-    const tts = ttsResolvedConfig();
-    const controller = new AbortController();
-    activeTTSAbort = controller;
-    const timeout = window.setTimeout(() => controller.abort(), 32000);
-    const cacheKey = `${tts.baseUrl}|${tts.model}|${tts.voice}|${text}`;
-    ui.ttsBusy = true;
-    if (ui.view === "chat") renderApp();
-    try {
-      let blob = ttsBlobCache.get(cacheKey);
-      if (!blob) {
-        blob = await synthesizeSpeech({
-          baseUrl: tts.baseUrl,
-          apiKey: tts.apiKey,
-          model: tts.model,
-          voice: tts.voice,
-          input: text,
-          instructions: TTS_INSTRUCTIONS,
-          signal: controller.signal
-        });
-        if (ttsBlobCache.size >= 24) ttsBlobCache.delete(ttsBlobCache.keys().next().value);
-        ttsBlobCache.set(cacheKey, blob);
-      }
-      if (activeTTSAbort === controller) activeTTSAbort = null;
-      ui.ttsBusy = false;
-      if (ui.view === "chat") renderApp();
-      const played = await playAudio(blob, {
-        rate: Number(state.settings.rate) || 0.88,
-        onStart: markListenStarted,
-        onError: () => {}
-      });
-      if (played) return true;
-    } catch (error) {
-      if (error?.name === "AbortError") return false;
-      if (manual) showToast("TTS 大模型暂时不可用，已切换为浏览器朗读。", "warn");
-    } finally {
-      window.clearTimeout(timeout);
-      if (activeTTSAbort === controller) activeTTSAbort = null;
-      if (ui.ttsBusy) {
-        ui.ttsBusy = false;
-        if (ui.view === "chat") renderApp();
-      }
-    }
+    const played = await playTTSModel(text, {
+      manual,
+      rate: Number(state.settings.rate) || 0.88,
+      onStart: markListenStarted
+    });
+    if (played) return true;
   } else if (manual && !("speechSynthesis" in window)) {
     showToast("当前浏览器无法朗读，请到家长中心配置 TTS 大模型。", "warn");
   }
@@ -1771,7 +2002,7 @@ async function sendChatMessage(rawText) {
   const text = String(rawText || "").trim().slice(0, 400);
   if (!text || ui.chatBusy) return;
   ensureChat();
-  stopListening();
+  cancelVoiceInput();
   stopAudio();
   cancelTTS();
   ui.chatListening = false;
@@ -1791,28 +2022,38 @@ async function sendChatMessage(rawText) {
 
 function startChatVoice() {
   if (ui.chatListening) {
-    stopListening();
-    ui.chatListening = false;
-    ui.chatInterim = "";
+    if (ui.chatInterim.includes("识别")) {
+      cancelVoiceInput();
+      ui.chatListening = false;
+      ui.chatInterim = "";
+      renderApp();
+      return;
+    }
+    finishVoiceInput();
+    if (sttReady() && recordingSupported()) ui.chatInterim = "正在用 STT 大模型识别…";
     renderApp();
     return;
   }
-  if (!speechSupported()) {
-    showToast("当前浏览器不支持语音识别，可以在输入框里打字和 Milo 聊天。", "warn");
+  if (!voiceInputSupported()) {
+    showToast(sttReady() ? "当前浏览器不支持麦克风录音，可以在输入框里打字和 Milo 聊天。" : "当前浏览器不支持语音识别，可以在输入框里打字和 Milo 聊天。", "warn");
     document.getElementById("chat-input")?.focus();
     return;
   }
   if (ui.chatBusy) return;
   cancelTTS();
   ui.chatListening = true;
-  ui.chatInterim = "";
+  ui.chatInterim = sttReady() && recordingSupported() ? "请说英语，说完再点一次麦克风结束。" : "";
   playSfx("listen", state.settings.sound);
   renderApp();
-  startListening({
-    onInterim: (text) => {
-      ui.chatInterim = text;
+  startVoiceInput({
+    onStart: () => {
       const live = document.querySelector("[data-chat-interim]");
-      if (live) live.textContent = text;
+      if (live) live.textContent = sttReady() && recordingSupported() ? "请说英语，说完再点一次麦克风结束。" : "请用英语或中文说出你的想法";
+    },
+    onInterim: (text) => {
+      ui.chatInterim = text === "正在识别…" ? "正在用 STT 大模型识别…" : text;
+      const live = document.querySelector("[data-chat-interim]");
+      if (live) live.textContent = ui.chatInterim;
     },
     onResult: (transcript) => {
       ui.chatListening = false;
@@ -1827,7 +2068,15 @@ function startChatVoice() {
         ? "麦克风权限没有打开，请在浏览器里允许麦克风，或直接打字聊天。"
         : code === "no-speech"
           ? "我没有听清，点一下麦克风再说一次吧。"
-          : "语音识别暂时走神了，可以打字或再试一次。";
+          : code === "no-microphone"
+            ? event.message || "没有检测到麦克风，请检查设备连接。"
+            : code === "mic-busy"
+              ? event.message || "麦克风正被其他应用占用，请关闭占用后重试。"
+              : code === "stt-error"
+                ? event.message || "STT 大模型暂时不可用，请检查设置，或直接打字聊天。"
+                : code === "unsupported"
+                  ? event.message || "当前浏览器不支持语音输入，可以打字聊天。"
+                  : "语音识别暂时走神了，可以打字或再试一次。";
       showToast(message, "warn");
       renderApp();
     },
@@ -1897,6 +2146,10 @@ function validateLLMFields(data) {
   if (tts.enabled && (!tts.baseUrl || !tts.model || !tts.voice)) return "启用 TTS 大模型前，请先填写接口地址、模型和音色。";
   if (tts.baseUrl && !/^https?:\/\//i.test(tts.baseUrl)) return "TTS 接口地址需要以 http:// 或 https:// 开头。";
   if (tts.enabled && tts.provider !== "custom" && !tts.effectiveApiKey) return "请填写 TTS API Key，或让 TTS 与聊天模型使用同一接口以复用 Key。";
+  const stt = readSTTForm(data, baseUrl, apiKey);
+  if (stt.enabled && (!stt.baseUrl || !stt.model)) return "启用 STT 大模型前，请先填写接口地址和模型。";
+  if (stt.baseUrl && !/^https?:\/\//i.test(stt.baseUrl)) return "STT 接口地址需要以 http:// 或 https:// 开头。";
+  if (stt.enabled && stt.provider !== "custom" && !stt.effectiveApiKey) return "请填写 STT API Key，或让 STT 与聊天模型使用同一接口以复用 Key。";
   return "";
 }
 
@@ -1912,7 +2165,20 @@ function readTTSForm(data, chatBaseUrl, chatApiKey) {
   return { enabled, provider, baseUrl, model, voice, apiKey, effectiveApiKey: apiKey || reuseKey };
 }
 
+function readSTTForm(data, chatBaseUrl, chatApiKey) {
+  const enabled = Boolean(data.get("sttEnabled"));
+  const provider = String(data.get("sttProvider") || "custom");
+  const baseUrl = String(data.get("sttBaseUrl") || "").trim().replace(/\/+$/, "");
+  const model = String(data.get("sttModel") || "").trim();
+  const language = String(data.get("sttLanguage") || "en");
+  const apiKey = String(data.get("sttApiKey") || "").trim();
+  const normalizedChatBase = String(chatBaseUrl || "").trim().replace(/\/+$/, "");
+  const reuseKey = baseUrl && baseUrl === normalizedChatBase ? String(chatApiKey || "").trim() : "";
+  return { enabled, provider, baseUrl, model, language, apiKey, effectiveApiKey: apiKey || reuseKey };
+}
+
 function saveLLMSettings(form) {
+  if (ui.testingSTT) cancelSTTTest();
   const data = new FormData(form);
   const error = validateLLMFields(data);
   if (error) {
@@ -1935,6 +2201,15 @@ function saveLLMSettings(form) {
     voice: tts.voice,
     apiKey: tts.apiKey
   };
+  const stt = readSTTForm(data, state.llm.baseUrl, state.llm.apiKey);
+  state.stt = {
+    enabled: stt.enabled,
+    provider: stt.provider,
+    baseUrl: stt.baseUrl,
+    model: stt.model,
+    language: stt.language,
+    apiKey: stt.apiKey
+  };
   saveState(state);
   closeModal();
   renderApp();
@@ -1942,7 +2217,8 @@ function saveLLMSettings(form) {
   const enabledNames = [];
   if (state.llm.enabled) enabledNames.push("大模型聊天");
   if (state.tts.enabled) enabledNames.push("TTS 发音");
-  showToast(enabledNames.length ? `已启用：${enabledNames.join(" + ")}，去自由聊试试吧！` : "已保存，大模型聊天与 TTS 均保持关闭。", "success");
+  if (state.stt.enabled) enabledNames.push("STT 识别");
+  showToast(enabledNames.length ? `已启用：${enabledNames.join(" + ")}，去自由聊试试吧！` : "已保存，大模型聊天、TTS 与 STT 均保持关闭。", "success");
 }
 
 async function testLLMConnection(button) {
@@ -2044,6 +2320,122 @@ async function testTTSConnection(button) {
   }
 }
 
+function mimeExtension(mimeType = "") {
+  const type = String(mimeType).toLowerCase();
+  if (type.includes("mp4") || type.includes("m4a")) return "mp4";
+  if (type.includes("ogg")) return "ogg";
+  if (type.includes("wav")) return "wav";
+  return "webm";
+}
+
+function sttErrorMessage(error) {
+  const name = error?.name || "";
+  if (name === "NotAllowedError" || name === "PermissionDeniedError") return "麦克风权限没有打开，请在浏览器地址栏允许麦克风后重试。";
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") return "没有检测到麦克风，请检查设备连接。";
+  if (name === "NotReadableError") return "麦克风正被其他应用占用，请关闭占用后重试。";
+  if (name === "UnsupportedError") return "当前浏览器不支持麦克风录音，请使用最新版 Chrome、Edge 或 Safari。";
+  if (name === "AbortError") return "STT 请求超时，请检查网络、接口地址或代理。";
+  const message = error?.message || "STT 连接失败";
+  if (/Failed to fetch|NetworkError|Load failed/i.test(message)) return "无法连接 STT：请检查网络、接口地址，或该服务是否允许浏览器跨域（CORS）。";
+  return message;
+}
+
+function cancelSTTTest() {
+  cancelRecording();
+  if (ui.sttTestAbort) {
+    ui.sttTestAbort.abort();
+    ui.sttTestAbort = null;
+  }
+  ui.testingSTT = false;
+  ui.sttTestRecording = false;
+}
+
+async function testSTTConnection(button) {
+  if (ui.testingSTT) {
+    if (ui.sttTestRecording) {
+      formError("正在结束录音并识别…", "info", "stt-test-result");
+      stopRecording();
+    }
+    return;
+  }
+  const form = button.closest("form");
+  if (!form) return;
+  const data = new FormData(form);
+  const chatBaseUrl = String(data.get("baseUrl") || "").trim();
+  const chatApiKey = String(data.get("apiKey") || "").trim();
+  const stt = readSTTForm(data, chatBaseUrl, chatApiKey);
+  if (!stt.baseUrl || !stt.model) {
+    formError("请先填写 STT 接口地址和模型。", "error", "stt-test-result");
+    return;
+  }
+  if (stt.provider !== "custom" && !stt.effectiveApiKey) {
+    formError("请填写 STT API Key，或与聊天模型使用同一接口以复用 Key。", "error", "stt-test-result");
+    return;
+  }
+  if (!recordingSupported()) {
+    formError("当前浏览器不支持麦克风录音，请使用最新版 Chrome、Edge 或 Safari。", "error", "stt-test-result");
+    return;
+  }
+  ui.testingSTT = true;
+  ui.sttTestRecording = true;
+  const original = button.innerHTML;
+  button.innerHTML = `${icon("mic", 17)} 正在录音… 点击结束`;
+  formError("请用英语说一句：Hello! I'm learning English. 说完后再点一次按钮结束。", "info", "stt-test-result");
+  try {
+    await startRecording({
+      timeout: 10000,
+      onStart: () => {
+        button.innerHTML = `${icon("mic", 17)} 正在录音… 点击结束`;
+      },
+      onStop: async ({ blob, mimeType }) => {
+        ui.sttTestRecording = false;
+        button.disabled = true;
+        button.innerHTML = `${icon("rotate", 17)} 正在识别…`;
+        formError("正在上传录音并调用 STT 大模型识别…", "info", "stt-test-result");
+        const controller = new AbortController();
+        ui.sttTestAbort = controller;
+        const timeout = window.setTimeout(() => controller.abort(), 32000);
+        try {
+          const text = await transcribeSpeech({
+            baseUrl: stt.baseUrl,
+            apiKey: stt.effectiveApiKey,
+            model: stt.model,
+            language: stt.language,
+            blob,
+            filename: `milo-stt-test.${mimeExtension(mimeType)}`,
+            signal: controller.signal
+          });
+          formError(`STT 识别成功！识别结果：${text}`, "success", "stt-test-result");
+          playSfx("success", state.settings.sound);
+        } catch (error) {
+          if (error?.name === "AbortError" && !ui.testingSTT) return;
+          formError(sttErrorMessage(error), "error", "stt-test-result");
+        } finally {
+          window.clearTimeout(timeout);
+          if (ui.sttTestAbort === controller) ui.sttTestAbort = null;
+          ui.testingSTT = false;
+          ui.sttTestRecording = false;
+          button.disabled = false;
+          button.innerHTML = original;
+        }
+      },
+      onError: (error) => {
+        ui.testingSTT = false;
+        ui.sttTestRecording = false;
+        button.disabled = false;
+        button.innerHTML = original;
+        formError(sttErrorMessage(error), "error", "stt-test-result");
+      }
+    });
+  } catch (error) {
+    ui.testingSTT = false;
+    ui.sttTestRecording = false;
+    button.disabled = false;
+    button.innerHTML = original;
+    formError(sttErrorMessage(error), "error", "stt-test-result");
+  }
+}
+
 function exportProgress() {
   const exportData = {
     app: "Milo 英语星球",
@@ -2096,6 +2488,7 @@ async function installApp() {
 
 function resetAllProgress() {
   cancelTTS();
+  cancelVoiceInput();
   stopAudio();
   state = resetState();
   ui.activeUnitId = null;
@@ -2112,6 +2505,9 @@ function resetAllProgress() {
   ui.pendingChatPrompt = null;
   ui.onboardingShown = false;
   ui.testingTTS = false;
+  ui.testingSTT = false;
+  ui.sttTestRecording = false;
+  ui.sttTestAbort = null;
   applyMotionSetting();
   closeModal();
   navigate("home");
@@ -2132,6 +2528,8 @@ function parseRoute() {
 }
 
 function navigate(path, options = {}) {
+  cancelVoiceInput();
+  if (ui.testingSTT) cancelSTTTest();
   closeModal();
   const target = `#/${String(path).replace(/^#?\/?/, "")}`;
   ui.preserveDialogueOnce = Boolean(options.preserveDialogue);
@@ -2143,6 +2541,7 @@ function navigate(path, options = {}) {
 }
 
 function handleRoute(options = {}) {
+  cancelVoiceInput();
   const route = parseRoute();
   const previous = `${ui.view}/${ui.sub}`;
   ui.view = route.view;
@@ -2176,7 +2575,7 @@ function handleRoute(options = {}) {
   if (route.view === "chat") {
     ensureChat();
     ui.chatListening = false;
-    stopListening();
+    cancelVoiceInput();
   }
 
   renderApp();
@@ -2205,6 +2604,7 @@ function handleRoute(options = {}) {
 function handleClick(event) {
   const backdrop = event.target.closest(".modal-backdrop");
   if (backdrop && event.target === backdrop && backdrop.dataset.modalClose !== "false") {
+    if (ui.testingSTT) cancelSTTTest();
     closeModal();
     return;
   }
@@ -2428,6 +2828,7 @@ function handleClick(event) {
       break;
     case "confirm-clear-chat":
       cancelTTS();
+      cancelVoiceInput();
       stopAudio();
       state.chatHistory = [];
       saveState(state);
@@ -2454,6 +2855,9 @@ function handleClick(event) {
     case "test-tts":
       testTTSConnection(target);
       break;
+    case "test-stt":
+      testSTTConnection(target);
+      break;
     case "reset-progress":
       openConfirm({
         title: "重置全部学习进度？",
@@ -2472,6 +2876,7 @@ function handleClick(event) {
       installApp();
       break;
     case "close-modal":
+      if (ui.testingSTT) cancelSTTTest();
       closeModal();
       break;
     case "skip-onboarding": {
@@ -2530,19 +2935,33 @@ function handleChange(event) {
     if (modelInput) modelInput.value = preset.model || "";
     if (voiceInput) voiceInput.value = preset.voice || "";
   }
+  if (event.target.name === "sttProvider" && event.target.closest('form[data-form="settings-ai"]')) {
+    const preset = sttProviders[event.target.value] || sttProviders.custom;
+    const form = event.target.closest("form");
+    const baseInput = form?.querySelector('[name="sttBaseUrl"]');
+    const modelInput = form?.querySelector('[name="sttModel"]');
+    if (baseInput) baseInput.value = preset.baseUrl || "";
+    if (modelInput) modelInput.value = preset.model || "";
+  }
 }
 
 function handleKeydown(event) {
   if (event.key !== "Escape") return;
   const backdrop = document.querySelector(".modal-backdrop");
   if (backdrop) {
-    if (backdrop.dataset.modalClose !== "false") closeModal();
+    if (backdrop.dataset.modalClose !== "false") {
+      if (ui.testingSTT) cancelSTTTest();
+      closeModal();
+    }
     return;
   }
-  if (ui.chatListening || ui.dialogue?.listening) {
-    stopListening();
+  if (ui.chatListening || ui.dialogue?.listening || ui.practice.status === "listening") {
+    cancelVoiceInput();
     ui.chatListening = false;
     if (ui.dialogue) ui.dialogue.listening = false;
+    if (ui.practice.status === "listening") {
+      ui.practice = { ...ui.practice, status: "try", heard: "", message: "已取消语音输入，可以再点麦克风重新说一次。" };
+    }
     renderApp();
   }
 }

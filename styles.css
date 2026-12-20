@@ -5225,6 +5225,14 @@ textarea:focus-visible,
   background: #f1f8fb;
 }
 
+.stt-toggle {
+  background: #f5f2fb;
+}
+
+.stt-test-row {
+  background: #f5f2fb;
+}
+
 .ai-notes code,
 .toggle-row code {
   padding: 1px 4px;

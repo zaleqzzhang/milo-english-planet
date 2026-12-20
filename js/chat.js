@@ -231,3 +231,47 @@ export async function synthesizeSpeech({ baseUrl, apiKey, model, voice, input, i
   if (!buffer.byteLength) throw new Error("TTS 接口返回了空音频");
   return new Blob([buffer], { type: "audio/mpeg" });
 }
+
+export async function transcribeSpeech({ baseUrl, apiKey, model, language = "en", blob, filename = "speech.webm", signal }) {
+  const endpoint = `${String(baseUrl || "").replace(/\/+$/, "")}/audio/transcriptions`;
+  if (!baseUrl || !model) throw new Error("请先填写 STT 接口地址和模型");
+  if (!(blob instanceof Blob) || !blob.size) throw new Error("没有可识别的录音");
+  const form = new FormData();
+  form.append("file", blob, filename);
+  form.append("model", model);
+  form.append("response_format", "json");
+  if (language && language !== "auto") form.append("language", language);
+  const headers = {};
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers,
+    signal,
+    body: form
+  });
+  if (!response.ok) {
+    let detail = "";
+    try {
+      const errorBody = await response.json();
+      detail = errorBody?.error?.message || errorBody?.message || "";
+    } catch {
+      try {
+        detail = (await response.text()).slice(0, 180);
+      } catch {
+        detail = "";
+      }
+    }
+    throw new Error(detail ? `${response.status}: ${detail}` : `STT 请求失败（${response.status}）`);
+  }
+  const contentType = response.headers.get("content-type") || "";
+  let text = "";
+  if (contentType.includes("application/json")) {
+    const data = await response.json();
+    text = data?.text || data?.transcript || data?.result || data?.data?.text || "";
+  } else {
+    text = await response.text();
+  }
+  const transcript = String(text || "").trim();
+  if (!transcript) throw new Error("STT 没有识别到语音，请靠近麦克风再试一次。");
+  return transcript;
+}

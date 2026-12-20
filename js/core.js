@@ -1,4 +1,4 @@
-import { dailyMissions, providers, ttsProviders } from "./data.js";
+import { dailyMissions, providers, ttsProviders, sttProviders } from "./data.js";
 
 const STORAGE_KEY = "milo-english-planet-v1";
 
@@ -32,6 +32,17 @@ function defaultTTS() {
     baseUrl: ttsProviders.openai.baseUrl,
     model: ttsProviders.openai.model,
     voice: ttsProviders.openai.voice,
+    apiKey: ""
+  };
+}
+
+function defaultSTT() {
+  return {
+    enabled: false,
+    provider: "openai",
+    baseUrl: sttProviders.openai.baseUrl,
+    model: sttProviders.openai.model,
+    language: "en",
     apiKey: ""
   };
 }
@@ -76,6 +87,7 @@ function defaultState() {
     },
     llm: defaultLLM(),
     tts: defaultTTS(),
+    stt: defaultSTT(),
     chatHistory: []
   };
 }
@@ -499,6 +511,129 @@ export function startListening(options = {}) {
     onError?.(error);
     onEnd?.();
     return false;
+  }
+}
+
+/* ---------- Microphone recording for STT ---------- */
+
+let activeRecording = null;
+
+export function recordingSupported() {
+  return Boolean(
+    typeof navigator !== "undefined" &&
+    navigator.mediaDevices?.getUserMedia &&
+    typeof MediaRecorder !== "undefined"
+  );
+}
+
+export function isRecording() {
+  return Boolean(activeRecording?.recorder && activeRecording.recorder.state !== "inactive");
+}
+
+export async function startRecording(options = {}) {
+  const { onStart, onStop, onError, onEnd, timeout = 14000 } = options;
+  cancelRecording();
+  if (!recordingSupported()) {
+    throw Object.assign(new Error("当前浏览器不支持麦克风录音"), { name: "UnsupportedError" });
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+  });
+  const candidates = [
+    "audio/webm;codecs=opus",
+    "audio/webm",
+    "audio/mp4",
+    "audio/ogg;codecs=opus"
+  ];
+  const mimeType = candidates.find((type) => {
+    try { return MediaRecorder.isTypeSupported(type); } catch { return false; }
+  }) || "";
+  let recorder;
+  try {
+    recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+  } catch (error) {
+    stream.getTracks().forEach((track) => track.stop());
+    throw error;
+  }
+  const recording = {
+    recorder,
+    stream,
+    chunks: [],
+    discard: false,
+    stopped: false,
+    timer: null
+  };
+  activeRecording = recording;
+  recorder.addEventListener("dataavailable", (event) => {
+    if (event.data?.size) recording.chunks.push(event.data);
+  });
+  recorder.addEventListener("stop", () => {
+    if (recording.stopped) return;
+    recording.stopped = true;
+    if (recording.timer) clearTimeout(recording.timer);
+    const chunks = recording.chunks.slice();
+    const type = recorder.mimeType || mimeType || chunks[0]?.type || "audio/webm";
+    recording.stream.getTracks().forEach((track) => track.stop());
+    if (activeRecording === recording) activeRecording = null;
+    if (recording.discard) return;
+    const blob = new Blob(chunks, { type });
+    if (!blob.size) {
+      onError?.(Object.assign(new Error("录音内容为空，请靠近麦克风再试一次。"), { name: "EmptyRecordingError" }));
+      onEnd?.();
+      return;
+    }
+    onStop?.({ blob, mimeType: type });
+  });
+  recorder.addEventListener("error", (event) => {
+    if (recording.timer) clearTimeout(recording.timer);
+    recording.stream.getTracks().forEach((track) => track.stop());
+    if (activeRecording === recording) activeRecording = null;
+    if (!recording.discard) {
+      onError?.(event.error || new Error("麦克风录音失败"));
+      onEnd?.();
+    }
+  });
+  await new Promise((resolve, reject) => {
+    recorder.addEventListener("start", () => {
+      onStart?.();
+      document.dispatchEvent(new CustomEvent("milo:listening", { detail: { active: true, mode: "recording" } }));
+      if (timeout > 0) {
+        recording.timer = setTimeout(() => {
+          if (activeRecording === recording && recorder.state !== "inactive") {
+            try { recorder.stop(); } catch { /* noop */ }
+          }
+        }, timeout);
+      }
+      resolve(true);
+    }, { once: true });
+    recorder.addEventListener("error", (event) => reject(event.error || new Error("麦克风录音启动失败")), { once: true });
+    try {
+      recorder.start(250);
+    } catch (error) {
+      recording.stream.getTracks().forEach((track) => track.stop());
+      if (activeRecording === recording) activeRecording = null;
+      reject(error);
+    }
+  });
+  return true;
+}
+
+export function stopRecording() {
+  if (activeRecording?.recorder && activeRecording.recorder.state !== "inactive") {
+    try { activeRecording.recorder.stop(); } catch { /* noop */ }
+  }
+}
+
+export function cancelRecording() {
+  if (!activeRecording) return;
+  const recording = activeRecording;
+  recording.discard = true;
+  if (recording.timer) clearTimeout(recording.timer);
+  if (recording.recorder.state !== "inactive") {
+    try { recording.recorder.stop(); } catch { /* noop */ }
+  } else {
+    recording.stream.getTracks().forEach((track) => track.stop());
+    activeRecording = null;
   }
 }
 
